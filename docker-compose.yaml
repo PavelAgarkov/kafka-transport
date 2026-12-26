@@ -1,0 +1,106 @@
+name: kafka-transport
+
+x-kafka-env: &kafka-env
+  # KRaft
+  CLUSTER_ID: "XunF-i5HTkKHK5M_yb0BYQ"
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-transport-kafka-1:9094,2@kafka-transport-kafka-2:9094,3@kafka-transport-kafka-3:9094
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+  # Listeners
+  KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9093,CONTROLLER://0.0.0.0:9094
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+
+  # Replication
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+  KAFKA_DELETE_TOPIC_ENABLE: "true"
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+
+x-kafka: &kafka
+  image: confluentinc/cp-kafka:7.7.1
+  healthcheck:
+    test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+    interval: 10s
+    timeout: 10s
+    retries: 30
+    start_period: 20s
+  networks:
+    - kafka-transport
+
+services:
+  kafka-1:
+    <<: *kafka
+    container_name: kafka-transport-kafka-1
+    hostname: kafka-transport-kafka-1
+    ports:
+      - "127.0.0.1:19093:9093"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-transport-kafka-1:9092,EXTERNAL://localhost:19093
+    volumes:
+      - kafka_1_data:/var/lib/kafka/data
+
+  kafka-2:
+    <<: *kafka
+    container_name: kafka-transport-kafka-2
+    hostname: kafka-transport-kafka-2
+    ports:
+      - "127.0.0.1:19094:9093"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-transport-kafka-2:9092,EXTERNAL://localhost:19094
+    volumes:
+      - kafka_2_data:/var/lib/kafka/data
+
+  kafka-3:
+    <<: *kafka
+    container_name: kafka-transport-kafka-3
+    hostname: kafka-transport-kafka-3
+    ports:
+      - "127.0.0.1:19095:9093"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-transport-kafka-3:9092,EXTERNAL://localhost:19095
+    volumes:
+      - kafka_3_data:/var/lib/kafka/data
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-transport-kafka-ui
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: kafka-transport
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-transport-kafka-1:9092,kafka-transport-kafka-2:9092,kafka-transport-kafka-3:9092
+    networks:
+      - kafka-transport
+
+volumes:
+  kafka_1_data:
+    name: kafka-transport-kafka-1-data
+  kafka_2_data:
+    name: kafka-transport-kafka-2-data
+  kafka_3_data:
+    name: kafka-transport-kafka-3-data
+
+networks:
+  kafka-transport:
+    name: kafka-transport-network
+    external: true
