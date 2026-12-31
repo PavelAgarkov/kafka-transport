@@ -2,11 +2,10 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
@@ -46,54 +45,79 @@ func run() error {
 		HandlerTimeout: 10 * time.Second,
 	}
 
-	var wg sync.WaitGroup
-
-	errCh := make(chan error, consumerCount)
-
+	consumerList := make([]*consumer.Consumer, consumerCount)
 	for i := 0; i < consumerCount; i++ {
-		wg.Go(func() {
-			log.Printf("starting manual consumer supervisor %d", i)
-
-			err := consumer.RunManualConsumer(
-				ctx,
-				config,
-				handle,
-				restartInterval,
-			)
-			if err != nil {
-				errCh <- fmt.Errorf(
-					"manual consumer supervisor %d: %w",
-					i,
-					err,
-				)
-
-				cancel()
-			}
-
-			log.Printf("manual consumer supervisor %d stopped", i)
-		})
+		con, err := consumer.NewConsumer(config, consumer.AdaptSingleHandler(handle), restartInterval, consumer.Async)
+		if err != nil {
+			return fmt.Errorf("create consumer %d: %w", i, err)
+		}
+		consumerList[i] = con
 	}
 
-	wg.Wait()
-	close(errCh)
+	supervisor := consumer.NewSupervisor()
 
-	var result error
-
-	for err := range errCh {
-		result = errors.Join(result, err)
+	err := supervisor.StartConsumers(ctx, consumerList)
+	if err != nil {
+		return fmt.Errorf("start consumers: %w", err)
 	}
 
-	return result
+	//time.Sleep(5 * time.Second)
+	//
+	//err = supervisor.StopConsumers(consumerList)
+	//if err != nil {
+	//	return fmt.Errorf("stop consumers: %w", err)
+	//}
+	//
+	////time.Sleep(5 * time.Second) // Wait for consumers to finish processing
+	//
+	//err = supervisor.StartConsumers(ctx, consumerList)
+	//if err != nil {
+	//	return fmt.Errorf("start consumers: %w", err)
+	//}
+	//
+	//time.Sleep(5 * time.Second)
+	//
+	//err = supervisor.StopConsumers(consumerList)
+	//if err != nil {
+	//	return fmt.Errorf("stop consumers: %w", err)
+	//}
+	//
+	////time.Sleep(5 * time.Second) // Wait for consumers to finish processing
+	//
+	//err = supervisor.StartConsumers(ctx, consumerList)
+	//if err != nil {
+	//	return fmt.Errorf("start consumers: %w", err)
+	//}
+	//
+	//time.Sleep(5 * time.Second)
+
+	<-ctx.Done() // Wait for termination signal
+
+	err = supervisor.StopConsumers(consumerList)
+	if err != nil {
+		return fmt.Errorf("stop consumers: %w", err)
+	}
+
+	return nil
 }
 
 func handle(ctx context.Context, record *kgo.Record) error {
 	log.Printf(
-		"manual consumer topic=%s partition=%d offset=%d key=%s value=%s",
-		record.Topic,
+		"processing started partition=%d offset=%d",
 		record.Partition,
 		record.Offset,
-		record.Key,
-		record.Value,
+	)
+
+	time.Sleep(2 * time.Second)
+
+	if rand.IntN(100) < 20 {
+		panic("panic for testing")
+	}
+
+	log.Printf(
+		"processing finished partition=%d offset=%d",
+		record.Partition,
+		record.Offset,
 	)
 
 	return nil

@@ -10,20 +10,15 @@ import (
 )
 
 func isRetryableError(err error) bool {
-	var kafkaErr *kerr.Error
-
-	if errors.As(err, &kafkaErr) {
+	if kafkaErr, ok := errors.AsType[*kerr.Error](err); ok {
 		return kafkaErr.Retriable
 	}
 
-	var netErr net.Error
-
-	if errors.As(err, &netErr) {
+	if _, ok := errors.AsType[net.Error](err); ok {
 		return true
 	}
 
-	return errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF)
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func isRestartableError(err error) bool {

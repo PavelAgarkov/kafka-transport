@@ -5,171 +5,210 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
+	"sync"
 	"time"
 )
 
-func RunAsyncBatchConsumer(
-	ctx context.Context,
-	config Config,
-	handler BatchHandler,
-	restartInterval time.Duration,
-) error {
-	if restartInterval <= 0 {
-		restartInterval = 5 * time.Second
-	}
+type consumerType string
 
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
+const (
+	Async  consumerType = "async"
+	Manual consumerType = "manual"
+)
 
-		c, err := NewAsyncBatchCommitConsumer(config, handler)
-		if err != nil {
-			return fmt.Errorf(
-				"create async batch consumer: %w",
-				err,
-			)
-		}
-
-		runErr := c.Run(ctx)
-		closeErr := c.Close()
-
-		if ctx.Err() != nil {
-			return closeErr
-		}
-
-		if runErr == nil {
-			return closeErr
-		}
-
-		if !isRestartableError(runErr) {
-			return errors.Join(runErr, closeErr)
-		}
-
-		slog.WarnContext(
-			ctx,
-			"restarting async batch consumer",
-			"groupID", config.GroupID,
-			"topic", config.Topic,
-			"error", runErr,
-			"closeError", closeErr,
-			"restartInterval", restartInterval,
-		)
-
-		select {
-		case <-ctx.Done():
-			return closeErr
-
-		case <-time.After(restartInterval):
-		}
+func newReader(consumerType consumerType, config Config, handler Handler) (Reader, error) {
+	switch consumerType {
+	case Async:
+		return NewAsyncCommitReader(config, handler)
+	case Manual:
+		return NewManualCommitReader(config, handler)
+	default:
+		return nil, fmt.Errorf("unknown consumer type: %s", consumerType)
 	}
 }
 
-func RunManualConsumer(
-	ctx context.Context,
+type Supervisor struct {
+	wg sync.WaitGroup
+}
+
+func NewSupervisor() *Supervisor {
+	return &Supervisor{
+		wg: sync.WaitGroup{},
+	}
+}
+
+type Consumer struct {
+	consumerType    consumerType
+	ctx             context.Context
+	cancel          context.CancelFunc
+	config          Config
+	handler         Handler
+	restartInterval time.Duration
+	runErr          error
+}
+
+func (cr *Consumer) setContext(ctx context.Context) {
+	cr.ctx, cr.cancel = context.WithCancel(ctx)
+	cr.runErr = nil
+}
+
+func NewConsumer(
 	config Config,
 	handler Handler,
 	restartInterval time.Duration,
-) error {
+	consumerType consumerType,
+) (*Consumer, error) {
+	if handler == nil {
+		return nil, errors.New("handler is nil")
+	}
+
+	switch consumerType {
+	case Async, Manual:
+	default:
+		return nil, fmt.Errorf("unknown consumer type: %s", consumerType)
+	}
+
 	if restartInterval <= 0 {
 		restartInterval = 5 * time.Second
 	}
 
+	return &Consumer{
+		config:          config,
+		handler:         handler,
+		restartInterval: restartInterval,
+		consumerType:    consumerType,
+	}, nil
+}
+
+func (cr *Consumer) runSession() (runErr error) {
+	reader, err := newReader(cr.consumerType, cr.config, cr.handler)
+	if err != nil {
+		return fmt.Errorf("create kafka consumer: %w", err)
+	}
+
+	defer func() {
+		if err := reader.Stop(); err != nil {
+			slog.ErrorContext(
+				cr.ctx,
+				"stop kafka consumer failed",
+				"consumerType", cr.consumerType,
+				"groupID", cr.config.GroupID,
+				"topic", cr.config.Topic,
+				"error", err,
+			)
+
+			runErr = errors.Join(runErr, fmt.Errorf("close kafka consumer: %w", err))
+		}
+	}()
+
+	return reader.Start(cr.ctx)
+}
+
+func (s *Supervisor) StartConsumers(ctx context.Context, consumers []*Consumer) error {
+	for i, cr := range consumers {
+		if cr == nil {
+			return fmt.Errorf("consumer %d is nil", i)
+		}
+		cr.setContext(ctx)
+	}
+
+	for _, cr := range consumers {
+		s.wg.Add(1)
+		go func(cr *Consumer) {
+			defer s.wg.Done()
+			defer cr.cancel()
+
+			defer func() {
+				if r := recover(); r != nil {
+					cr.runErr = fmt.Errorf("consumer panic: %v", r)
+
+					slog.ErrorContext(
+						cr.ctx,
+						"panic in consumer",
+						"groupID", cr.config.GroupID,
+						"topic", cr.config.Topic,
+						"error", r,
+						"stack", string(debug.Stack()),
+					)
+				}
+			}()
+
+			cr.run()
+		}(cr)
+	}
+
+	return nil
+}
+
+func (cr *Consumer) run() {
 	for {
-		if ctx.Err() != nil {
-			return nil
+		if cr.ctx.Err() != nil {
+			return
 		}
 
-		c, err := NewRetryConsumer(config, handler)
-		if err != nil {
-			return fmt.Errorf("create manual commit consumer: %w", err)
-		}
-
-		runErr := c.Run(ctx)
-
-		c.Close()
-
-		if ctx.Err() != nil {
-			return runErr
-		}
-
+		runErr := cr.runSession()
 		if runErr == nil {
-			return nil
+			return
+		}
+
+		if cr.ctx.Err() != nil {
+			cr.runErr = runErr
+			return
 		}
 
 		if !isRestartableError(runErr) &&
 			!errors.Is(runErr, context.DeadlineExceeded) {
-			return runErr
+
+			cr.runErr = runErr
+
+			slog.ErrorContext(
+				cr.ctx,
+				"manual commit reader stopped",
+				"groupID", cr.config.GroupID,
+				"topic", cr.config.Topic,
+				"error", runErr,
+			)
+
+			return
 		}
 
 		slog.WarnContext(
-			ctx,
-			"restarting manual commit consumer",
-			"groupID", config.GroupID,
-			"topic", config.Topic,
+			cr.ctx,
+			"restarting manual commit reader",
+			"groupID", cr.config.GroupID,
+			"topic", cr.config.Topic,
 			"error", runErr,
-			"restartInterval", restartInterval,
+			"restartInterval", cr.restartInterval,
 		)
 
 		select {
-		case <-ctx.Done():
-			return nil
+		case <-cr.ctx.Done():
+			return
 
-		case <-time.After(restartInterval):
+		case <-time.After(cr.restartInterval):
 		}
 	}
 }
 
-func RunAsyncConsumer(
-	ctx context.Context,
-	config Config,
-	handler Handler,
-	restartInterval time.Duration,
-) error {
-	if restartInterval <= 0 {
-		restartInterval = 5 * time.Second
-	}
-
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-
-		c, err := NewAsyncCommitConsumer(config, handler)
-		if err != nil {
-			return fmt.Errorf("create consumer: %w", err)
-		}
-
-		runErr := c.Run(ctx)
-		closeErr := c.Close()
-
-		if ctx.Err() != nil {
-			return closeErr
-		}
-
-		if runErr == nil {
-			return closeErr
-		}
-
-		if !isRestartableError(runErr) {
-			return errors.Join(runErr, closeErr)
-		}
-
-		slog.WarnContext(
-			ctx,
-			"restarting kafka consumer",
-			"groupID", config.GroupID,
-			"topic", config.Topic,
-			"error", runErr,
-			"closeError", closeErr,
-			"restartInterval", restartInterval,
-		)
-
-		select {
-		case <-ctx.Done():
-			return closeErr
-
-		case <-time.After(restartInterval):
+func (s *Supervisor) StopConsumers(consumers []*Consumer) error {
+	for _, cr := range consumers {
+		if cr != nil && cr.cancel != nil {
+			cr.cancel()
 		}
 	}
+
+	s.wg.Wait()
+
+	var result error
+
+	for _, cr := range consumers {
+		if cr == nil {
+			continue
+		}
+
+		result = errors.Join(result, cr.runErr)
+	}
+
+	return result
 }

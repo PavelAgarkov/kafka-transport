@@ -4,25 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-type AsyncCommitConsumer struct {
+type AsyncCommitReader struct {
 	client         *kgo.Client
 	handler        Handler
 	retryInterval  time.Duration
 	handlerTimeout time.Duration
 }
 
-func NewAsyncCommitConsumer(
-	config Config,
-	handler Handler,
-) (*AsyncCommitConsumer, error) {
+func NewAsyncCommitReader(config Config, handler Handler) (*AsyncCommitReader, error) {
 	if config.RetryInterval <= 0 {
 		config.RetryInterval = 3 * time.Second
 	}
@@ -48,7 +45,7 @@ func NewAsyncCommitConsumer(
 		kgo.Balancers(kgo.CooperativeStickyBalancer()),
 
 		kgo.WithLogger(
-			kgo.BasicLogger(os.Stderr, kgo.LogLevelDebug, nil),
+			kgo.BasicLogger(os.Stderr, kgo.LogLevelInfo, nil),
 		),
 
 		kgo.OnPartitionsAssigned(func(
@@ -56,18 +53,14 @@ func NewAsyncCommitConsumer(
 			_ *kgo.Client,
 			partitions map[string][]int32,
 		) {
-			slog.InfoContext(
-				ctx,
-				"kafka partitions assigned",
-				"partitions", partitions,
-			)
+			slog.InfoContext(ctx, "kafka partitions assigned", "partitions", partitions)
 		}),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka consumer: %w", err)
 	}
 
-	return &AsyncCommitConsumer{
+	return &AsyncCommitReader{
 		client:         client,
 		handler:        handler,
 		retryInterval:  config.RetryInterval,
@@ -75,8 +68,9 @@ func NewAsyncCommitConsumer(
 	}, nil
 }
 
-func (c *AsyncCommitConsumer) Run(ctx context.Context) error {
-	log.Println("Starting consumer")
+func (c *AsyncCommitReader) Start(ctx context.Context) error {
+	slog.InfoContext(ctx, "starting async commit reader")
+
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -84,10 +78,6 @@ func (c *AsyncCommitConsumer) Run(ctx context.Context) error {
 
 		retry, err := c.consume(ctx)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-
 			return err
 		}
 
@@ -102,24 +92,21 @@ func (c *AsyncCommitConsumer) Run(ctx context.Context) error {
 	}
 }
 
-func (c *AsyncCommitConsumer) consume(
-	ctx context.Context,
-) (bool, error) {
+func (c *AsyncCommitReader) consume(ctx context.Context) (bool, error) {
 	fetches := c.client.PollRecords(ctx, 1)
 
 	defer c.client.AllowRebalance()
 
-	if ctx.Err() != nil {
-		return false, nil
-	}
-
 	retryFetch := false
+
 	for _, fetchErr := range fetches.Errors() {
 		err := fetchErr.Err
 
 		var dataLoss *kgo.ErrDataLoss
-
 		switch {
+		case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+			continue
+
 		case errors.As(err, &dataLoss):
 			slog.ErrorContext(
 				ctx,
@@ -130,6 +117,8 @@ func (c *AsyncCommitConsumer) consume(
 			)
 
 		case isRetryableError(err):
+			retryFetch = true
+
 			slog.WarnContext(
 				ctx,
 				"temporary kafka fetch error",
@@ -138,18 +127,9 @@ func (c *AsyncCommitConsumer) consume(
 				"error", err,
 			)
 
-			retryFetch = true
-
 		default:
-			return false, fmt.Errorf(
-				"fetch kafka messages: %w",
-				err,
-			)
+			return false, fmt.Errorf("fetch kafka messages: %w", err)
 		}
-	}
-
-	if ctx.Err() != nil {
-		return false, nil
 	}
 
 	iter := fetches.RecordIter()
@@ -160,7 +140,7 @@ func (c *AsyncCommitConsumer) consume(
 
 	record := iter.Next()
 
-	if err := c.handle(ctx, record); err != nil {
+	if err := c.handle(ctx, []*kgo.Record{record}); err != nil {
 		slog.ErrorContext(
 			ctx,
 			"kafka message processing failed",
@@ -180,20 +160,27 @@ func (c *AsyncCommitConsumer) consume(
 	return false, nil
 }
 
-func (c *AsyncCommitConsumer) handle(
-	ctx context.Context,
-	record *kgo.Record,
-) error {
-	handlerCtx, cancel := context.WithTimeout(
-		context.WithoutCancel(ctx),
-		c.handlerTimeout,
-	)
+func (c *AsyncCommitReader) handle(ctx context.Context, records []*kgo.Record) (handlerErr error) {
+	handlerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.handlerTimeout)
 	defer cancel()
 
-	return c.handler(handlerCtx, record)
+	defer func() {
+		if r := recover(); r != nil {
+			handlerErr = fmt.Errorf("kafka handler panic: %v", r)
+
+			slog.ErrorContext(
+				handlerCtx,
+				"panic in kafka handler",
+				"error", r,
+				"stack", string(debug.Stack()),
+			)
+		}
+	}()
+
+	return c.handler(handlerCtx, records)
 }
 
-func (c *AsyncCommitConsumer) resetOffset(record *kgo.Record) {
+func (c *AsyncCommitReader) resetOffset(record *kgo.Record) {
 	c.client.SetOffsets(
 		map[string]map[int32]kgo.EpochOffset{
 			record.Topic: {
@@ -206,7 +193,7 @@ func (c *AsyncCommitConsumer) resetOffset(record *kgo.Record) {
 	)
 }
 
-func (c *AsyncCommitConsumer) Close() error {
+func (c *AsyncCommitReader) Stop() error {
 	defer c.client.CloseAllowingRebalance()
 
 	ctx, cancel := context.WithTimeout(

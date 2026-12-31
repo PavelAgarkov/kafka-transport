@@ -2,7 +2,10 @@ module github.com/PavelAgarkov/kafka-transport
 
 go 1.26.2
 
-require github.com/twmb/franz-go v1.22.5
+require (
+	github.com/google/uuid v1.6.0
+	github.com/twmb/franz-go v1.22.5
+)
 
 require (
 	github.com/klauspost/compress v1.20.5 // indirect

@@ -97,7 +97,7 @@ func NewAsyncBatchCommitConsumer(
 	return c, nil
 }
 
-func (c *AsyncBatchCommitConsumer) Run(ctx context.Context) error {
+func (c *AsyncBatchCommitConsumer) Start(ctx context.Context) error {
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -455,7 +455,7 @@ func (c *AsyncBatchCommitConsumer) consume(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-func (c *AsyncBatchCommitConsumer) Close() error {
+func (c *AsyncBatchCommitConsumer) Stop() error {
 	defer c.client.CloseAllowingRebalance()
 
 	ctx, cancel := context.WithTimeout(

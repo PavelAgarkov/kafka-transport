@@ -6,24 +6,23 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-type Handler func(ctx context.Context, record *kgo.Record) error
-
-type RetryConsumer struct {
+type ManualCommitReader struct {
 	client         *kgo.Client
 	handler        Handler
 	retryInterval  time.Duration
 	handlerTimeout time.Duration
 }
 
-func NewRetryConsumer(
+func NewManualCommitReader(
 	config Config,
 	handler Handler,
-) (*RetryConsumer, error) {
+) (*ManualCommitReader, error) {
 	if config.RetryInterval <= 0 {
 		config.RetryInterval = 3 * time.Second
 	}
@@ -62,7 +61,7 @@ func NewRetryConsumer(
 		return nil, fmt.Errorf("create kafka consumer: %w", err)
 	}
 
-	return &RetryConsumer{
+	return &ManualCommitReader{
 		client:         client,
 		handler:        handler,
 		retryInterval:  config.RetryInterval,
@@ -70,8 +69,8 @@ func NewRetryConsumer(
 	}, nil
 }
 
-func (c *RetryConsumer) Run(ctx context.Context) error {
-	slog.InfoContext(ctx, "starting manual commit consumer")
+func (c *ManualCommitReader) Start(ctx context.Context) error {
+	slog.InfoContext(ctx, "starting manual commit reader")
 
 	for {
 		if ctx.Err() != nil {
@@ -94,14 +93,10 @@ func (c *RetryConsumer) Run(ctx context.Context) error {
 	}
 }
 
-func (c *RetryConsumer) consume(ctx context.Context) (bool, error) {
+func (c *ManualCommitReader) consume(ctx context.Context) (bool, error) {
 	fetches := c.client.PollRecords(ctx, 1)
 
 	defer c.client.AllowRebalance()
-
-	if ctx.Err() != nil {
-		return false, nil
-	}
 
 	retryFetch := false
 
@@ -111,8 +106,8 @@ func (c *RetryConsumer) consume(ctx context.Context) (bool, error) {
 		var dataLoss *kgo.ErrDataLoss
 
 		switch {
-		case ctx.Err() != nil:
-			return false, nil
+		case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+			continue
 
 		case errors.As(err, &dataLoss):
 			slog.ErrorContext(
@@ -142,10 +137,6 @@ func (c *RetryConsumer) consume(ctx context.Context) (bool, error) {
 		}
 	}
 
-	if ctx.Err() != nil {
-		return false, nil
-	}
-
 	iter := fetches.RecordIter()
 
 	if iter.Done() {
@@ -154,7 +145,7 @@ func (c *RetryConsumer) consume(ctx context.Context) (bool, error) {
 
 	record := iter.Next()
 
-	if err := c.handle(ctx, record); err != nil {
+	if err := c.handle(ctx, []*kgo.Record{record}); err != nil {
 		slog.ErrorContext(
 			ctx,
 			"kafka message processing failed",
@@ -163,10 +154,6 @@ func (c *RetryConsumer) consume(ctx context.Context) (bool, error) {
 			"offset", record.Offset,
 			"error", err,
 		)
-
-		if ctx.Err() != nil {
-			return false, nil
-		}
 
 		c.resetOffset(record)
 
@@ -180,33 +167,34 @@ func (c *RetryConsumer) consume(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-func (c *RetryConsumer) handle(
-	ctx context.Context,
-	record *kgo.Record,
-) error {
-	handlerCtx, cancel := context.WithTimeout(
-		context.WithoutCancel(ctx),
-		c.handlerTimeout,
-	)
+func (c *ManualCommitReader) handle(ctx context.Context, records []*kgo.Record) (handlerErr error) {
+	handlerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.handlerTimeout)
 	defer cancel()
 
-	return c.handler(handlerCtx, record)
+	defer func() {
+		if r := recover(); r != nil {
+			handlerErr = fmt.Errorf("kafka handler panic: %v", r)
+
+			slog.ErrorContext(
+				handlerCtx,
+				"panic in kafka handler",
+				"error", r,
+				"stack", string(debug.Stack()),
+			)
+		}
+	}()
+
+	return c.handler(handlerCtx, records)
 }
 
-func (c *RetryConsumer) commit(
-	ctx context.Context,
-	record *kgo.Record,
-) error {
-	commitCtx, cancel := context.WithTimeout(
-		context.WithoutCancel(ctx),
-		5*time.Second,
-	)
+func (c *ManualCommitReader) commit(ctx context.Context, record *kgo.Record) error {
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
 	return c.client.CommitRecords(commitCtx, record)
 }
 
-func (c *RetryConsumer) resetOffset(record *kgo.Record) {
+func (c *ManualCommitReader) resetOffset(record *kgo.Record) {
 	c.client.SetOffsets(
 		map[string]map[int32]kgo.EpochOffset{
 			record.Topic: {
@@ -219,6 +207,7 @@ func (c *RetryConsumer) resetOffset(record *kgo.Record) {
 	)
 }
 
-func (c *RetryConsumer) Close() {
+func (c *ManualCommitReader) Stop() error {
 	c.client.CloseAllowingRebalance()
+	return nil
 }
