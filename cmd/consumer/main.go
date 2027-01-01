@@ -53,7 +53,7 @@ func run() error {
 
 	consumerList := make([]*consumer.Consumer, consumerCount)
 	for i := 0; i < consumerCount; i++ {
-		con, err := consumer.NewConsumer(config, consumer.AdaptSingleHandler(handle), restartInterval, consumer.Manual)
+		con, err := consumer.NewConsumer(config, consumer.AdaptSingleHandler(handle), restartInterval, consumer.Async)
 		if err != nil {
 			return fmt.Errorf("create consumer %d: %w", i, err)
 		}

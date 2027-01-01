@@ -2,19 +2,24 @@ package producer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"sync"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/plugin/kprom"
 )
 
+var ErrProducerClosed = errors.New("kafka producer is closed")
+
 type Producer struct {
 	client *kgo.Client
-}
 
-type RegistererFactory func(config Config) prometheus.Registerer
+	mu      sync.Mutex
+	closed  bool
+	pending sync.WaitGroup
+}
 
 func NewProducer(config Config, factory RegistererFactory) (*Producer, error) {
 	if config.Partitioner == nil {
@@ -49,12 +54,28 @@ func NewProducer(config Config, factory RegistererFactory) (*Producer, error) {
 	return &Producer{client: client}, nil
 }
 
-func (p *Producer) Produce(ctx context.Context, key []byte, value []byte) error {
-	record := &kgo.Record{
-		Key:   key,
-		Value: value,
+func (p *Producer) beginProduce(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.closed {
+		return ErrProducerClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
+	p.pending.Add(1)
+	return nil
+}
+
+func (p *Producer) Produce(ctx context.Context, key, value []byte) error {
+	if err := p.beginProduce(ctx); err != nil {
+		return err
+	}
+	defer p.pending.Done()
+
+	record := &kgo.Record{Key: key, Value: value}
 	if err := p.client.ProduceSync(ctx, record).FirstErr(); err != nil {
 		return fmt.Errorf("produce kafka message: %w", err)
 	}
@@ -64,7 +85,6 @@ func (p *Producer) Produce(ctx context.Context, key []byte, value []byte) error 
 
 func (p *Producer) ProduceMany(ctx context.Context, messages []Message) kgo.ProduceResults {
 	records := make([]*kgo.Record, 0, len(messages))
-
 	for _, message := range messages {
 		records = append(records, &kgo.Record{
 			Key:   message.Key,
@@ -72,9 +92,27 @@ func (p *Producer) ProduceMany(ctx context.Context, messages []Message) kgo.Prod
 		})
 	}
 
+	if err := p.beginProduce(ctx); err != nil {
+		results := make(kgo.ProduceResults, len(records))
+		for i, record := range records {
+			results[i] = kgo.ProduceResult{Record: record, Err: err}
+		}
+		return results
+	}
+	defer p.pending.Done()
+
 	return p.client.ProduceSync(ctx, records...)
 }
 
 func (p *Producer) Close() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.mu.Unlock()
+
+	p.pending.Wait()
 	p.client.Close()
 }

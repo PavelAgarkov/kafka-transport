@@ -3,6 +3,7 @@ package producer
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -20,11 +21,18 @@ type AsyncProducer struct {
 
 	mu       sync.Mutex
 	firstErr error
+
+	closed bool
+	config Config
 }
 
 func NewAsyncProducer(config Config, factory RegistererFactory) (*AsyncProducer, error) {
 	if config.Partitioner == nil {
 		config.Partitioner = kgo.RoundRobinPartitioner()
+	}
+
+	if config.DrainTimeout == 0 {
+		config.DrainTimeout = 30 * time.Second
 	}
 
 	opts := []kgo.Opt{
@@ -57,7 +65,7 @@ func NewAsyncProducer(config Config, factory RegistererFactory) (*AsyncProducer,
 		return nil, fmt.Errorf("create kafka async producer: %w", err)
 	}
 
-	return &AsyncProducer{client: client}, nil
+	return &AsyncProducer{client: client, config: config}, nil
 }
 
 func (p *AsyncProducer) Produce(
@@ -66,20 +74,24 @@ func (p *AsyncProducer) Produce(
 	value []byte,
 	callback DeliveryCallback,
 ) {
-	record := &kgo.Record{
-		Key:   key,
-		Value: value,
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		if callback != nil {
+			callback(nil, fmt.Errorf("kafka producer is closed"))
+		}
+		return
 	}
-
 	p.pending.Add(1)
+	p.mu.Unlock()
 
+	record := &kgo.Record{Key: key, Value: value}
 	p.client.Produce(ctx, record, func(r *kgo.Record, err error) {
 		defer p.pending.Done()
 
 		if err != nil {
 			p.storeError(err)
 		}
-
 		if callback != nil {
 			callback(r, err)
 		}
@@ -95,9 +107,9 @@ func (p *AsyncProducer) storeError(err error) {
 	}
 }
 
-func (p *AsyncProducer) Drain(ctx context.Context) error {
+func (p *AsyncProducer) drain(ctx context.Context) {
 	if err := p.client.Flush(ctx); err != nil {
-		return fmt.Errorf("flush kafka producer: %w", err)
+		slog.ErrorContext(ctx, "failed to flush kafka producer", "error", err)
 	}
 
 	p.pending.Wait()
@@ -107,17 +119,26 @@ func (p *AsyncProducer) Drain(ctx context.Context) error {
 	p.mu.Unlock()
 
 	if err != nil {
-		return fmt.Errorf("kafka delivery failed: %w", err)
+		slog.ErrorContext(ctx, "kafka producer encountered errors during delivery", "error", err)
 	}
+}
 
-	return nil
+func (p *AsyncProducer) setClosed() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.closed = true
 }
 
 func (p *AsyncProducer) Close() error {
 	defer p.client.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	p.setClosed()
+
+	ctx, cancel := context.WithTimeout(context.Background(), p.config.DrainTimeout)
 	defer cancel()
 
-	return p.Drain(ctx)
+	p.drain(ctx)
+
+	return nil
 }

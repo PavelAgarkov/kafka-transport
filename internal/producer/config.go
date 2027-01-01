@@ -1,6 +1,10 @@
 package producer
 
-import "github.com/twmb/franz-go/pkg/kgo"
+import (
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+)
 
 type Config struct {
 	Brokers            []string
@@ -8,4 +12,5 @@ type Config struct {
 	Acks               kgo.Acks
 	Partitioner        kgo.Partitioner
 	DisableIdempotency bool
+	DrainTimeout       time.Duration
 }

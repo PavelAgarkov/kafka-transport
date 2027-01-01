@@ -21,6 +21,8 @@ import (
 const (
 	produceInterval = time.Second
 	produceTimeout  = 10 * time.Second
+	batchInterval   = time.Second
+	batchSize       = 10
 	metricsAddr     = "127.0.0.1:9101"
 )
 
@@ -106,7 +108,20 @@ func run() (runErr error) {
 	runID := time.Now().UnixNano()
 
 	defer func() {
-		log.Printf("producer stopped, messages sent: %d", sequence)
+		log.Printf("single producer stopped, messages sent: %d", sequence)
+	}()
+
+	batchCtx, stopBatch := context.WithCancel(ctx)
+	batchDone := make(chan struct{})
+
+	go func() {
+		defer close(batchDone)
+		runBatchProducer(batchCtx, p, runID)
+	}()
+
+	defer func() {
+		stopBatch()
+		<-batchDone
 	}()
 
 	for {
@@ -121,6 +136,7 @@ func run() (runErr error) {
 			return fmt.Errorf("serve metrics: %w", err)
 
 		case <-ticker.C:
+			//default:
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -134,16 +150,21 @@ func run() (runErr error) {
 
 			value, err := json.Marshal(message)
 			if err != nil {
-				return fmt.Errorf("marshal message: %w", err)
+				log.Println("failed to marshal message:", err)
+				continue
 			}
 
+			if ctx.Err() != nil {
+				return nil
+			}
 			if err := produce(ctx, p, message.ID, value); err != nil {
-				return err
+				log.Println("failed to produce message:", err)
+				continue
 			}
 
 			sequence++
 			if sequence%100 == 0 {
-				log.Printf("messages sent: %d", sequence)
+				log.Printf("single messages sent: %d", sequence)
 			}
 		}
 	}
@@ -162,4 +183,74 @@ func produce(
 	defer cancel()
 
 	return p.Produce(produceCtx, []byte(key), value)
+}
+
+func runBatchProducer(ctx context.Context, p *producer.Producer, runID int64) {
+	ticker := time.NewTicker(batchInterval)
+	defer ticker.Stop()
+
+	var sequence uint64
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			//default:
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		messages := make([]producer.Message, 0, batchSize)
+
+		for i := 0; i < batchSize; i++ {
+			sequence++
+
+			message := Message{
+				ID:        fmt.Sprintf("car-batch-%d-%d", runID, sequence),
+				Status:    "ACTIVE",
+				Sequence:  sequence,
+				CreatedAt: time.Now().UTC(),
+			}
+
+			value, err := json.Marshal(message)
+			if err != nil {
+				log.Printf("marshal batch message %s: %v", message.ID, err)
+				continue
+			}
+
+			messages = append(messages, producer.Message{
+				Key:   []byte(message.ID),
+				Value: value,
+			})
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+		if len(messages) == 0 {
+			continue
+		}
+
+		produceCtx, cancel := context.WithTimeout(
+			context.WithoutCancel(ctx),
+			produceTimeout,
+		)
+		results := p.ProduceMany(produceCtx, messages)
+		cancel()
+
+		var delivered, failed int
+		for _, result := range results {
+			if result.Err != nil {
+				failed++
+				log.Printf("produce batch message %s: %v", result.Record.Key, result.Err)
+				continue
+			}
+			delivered++
+		}
+
+		log.Printf("batch completed: delivered=%d failed=%d", delivered, failed)
+	}
 }
