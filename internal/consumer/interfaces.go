@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 type (
-	Handler       func(ctx context.Context, records []*kgo.Record) error
-	SingleHandler func(ctx context.Context, record *kgo.Record) error
+	Handler           func(ctx context.Context, records []*kgo.Record) error
+	SingleHandler     func(ctx context.Context, record *kgo.Record) error
+	RegistererFactory func(config Config, mode string, workerID int) prometheus.Registerer
 
 	Reader interface {
 		Start(ctx context.Context) error

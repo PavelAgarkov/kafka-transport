@@ -2,14 +2,20 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net"
+	"net/http"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/PavelAgarkov/kafka-transport/internal/consumer"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -47,58 +53,72 @@ func run() error {
 
 	consumerList := make([]*consumer.Consumer, consumerCount)
 	for i := 0; i < consumerCount; i++ {
-		con, err := consumer.NewConsumer(config, consumer.AdaptSingleHandler(handle), restartInterval, consumer.Async)
+		con, err := consumer.NewConsumer(config, consumer.AdaptSingleHandler(handle), restartInterval, consumer.Manual)
 		if err != nil {
 			return fmt.Errorf("create consumer %d: %w", i, err)
 		}
 		consumerList[i] = con
 	}
 
-	supervisor := consumer.NewSupervisor()
+	registry := prometheus.NewRegistry()
 
-	err := supervisor.StartConsumers(ctx, consumerList)
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
+
+	metricsServer := &http.Server{
+		Addr:              "127.0.0.1:9100",
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	listener, err := net.Listen("tcp", metricsServer.Addr)
 	if err != nil {
+		return fmt.Errorf("listen for metrics: %w", err)
+	}
+	defer listener.Close()
+
+	supervisor := consumer.NewSupervisor(func(config consumer.Config, mode string, workerID int) prometheus.Registerer {
+		return prometheus.WrapRegistererWith(
+			prometheus.Labels{
+				"consumer_group": config.GroupID,
+				"consumer_mode":  mode,
+				"worker":         strconv.Itoa(workerID),
+			},
+			registry,
+		)
+	})
+	if err := supervisor.StartConsumers(ctx, consumerList); err != nil {
 		return fmt.Errorf("start consumers: %w", err)
 	}
 
-	//time.Sleep(5 * time.Second)
-	//
-	//err = supervisor.StopConsumers(consumerList)
-	//if err != nil {
-	//	return fmt.Errorf("stop consumers: %w", err)
-	//}
-	//
-	////time.Sleep(5 * time.Second) // Wait for consumers to finish processing
-	//
-	//err = supervisor.StartConsumers(ctx, consumerList)
-	//if err != nil {
-	//	return fmt.Errorf("start consumers: %w", err)
-	//}
-	//
-	//time.Sleep(5 * time.Second)
-	//
-	//err = supervisor.StopConsumers(consumerList)
-	//if err != nil {
-	//	return fmt.Errorf("stop consumers: %w", err)
-	//}
-	//
-	////time.Sleep(5 * time.Second) // Wait for consumers to finish processing
-	//
-	//err = supervisor.StartConsumers(ctx, consumerList)
-	//if err != nil {
-	//	return fmt.Errorf("start consumers: %w", err)
-	//}
-	//
-	//time.Sleep(5 * time.Second)
+	metricsErrCh := make(chan error, 1)
+	go func() {
+		metricsErrCh <- metricsServer.Serve(listener)
+	}()
 
-	<-ctx.Done() // Wait for termination signal
+	log.Printf("metrics available at http://%s/metrics", listener.Addr())
 
-	err = supervisor.StopConsumers(consumerList)
-	if err != nil {
-		return fmt.Errorf("stop consumers: %w", err)
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case err := <-metricsErrCh:
+		if !errors.Is(err, http.ErrServerClosed) {
+			runErr = fmt.Errorf("serve metrics: %w", err)
+		}
 	}
 
-	return nil
+	if err := supervisor.StopConsumers(consumerList); err != nil {
+		runErr = errors.Join(runErr, fmt.Errorf("stop consumers: %w", err))
+	}
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+
+	if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+		runErr = errors.Join(runErr, fmt.Errorf("shutdown metrics server: %w", err))
+	}
+
+	return runErr
 }
 
 func handle(ctx context.Context, record *kgo.Record) error {

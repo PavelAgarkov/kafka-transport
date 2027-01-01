@@ -8,6 +8,9 @@ import (
 	"runtime/debug"
 	"sync"
 	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/plugin/kprom"
 )
 
 type consumerType string
@@ -17,24 +20,47 @@ const (
 	Manual consumerType = "manual"
 )
 
-func newReader(consumerType consumerType, config Config, handler Handler) (Reader, error) {
-	switch consumerType {
+func newReader(
+	kind consumerType,
+	config Config,
+	handler Handler,
+	factory RegistererFactory,
+	workerID int,
+) (Reader, error) {
+	makeHooks := func() []kgo.Hook {
+		if factory == nil {
+			return nil
+		}
+
+		registerer := factory(config, string(kind), workerID)
+		if registerer == nil {
+			return nil
+		}
+
+		return []kgo.Hook{
+			kprom.NewMetrics("kafka", kprom.Registerer(registerer)),
+		}
+	}
+
+	switch kind {
 	case Async:
-		return NewAsyncCommitReader(config, handler)
+		return NewAsyncCommitReader(config, handler, makeHooks()...)
 	case Manual:
-		return NewManualCommitReader(config, handler)
+		return NewManualCommitReader(config, handler, makeHooks()...)
 	default:
-		return nil, fmt.Errorf("unknown consumer type: %s", consumerType)
+		return nil, fmt.Errorf("unknown consumer type: %s", kind)
 	}
 }
 
 type Supervisor struct {
-	wg sync.WaitGroup
+	registererFactory RegistererFactory
+	wg                sync.WaitGroup
 }
 
-func NewSupervisor() *Supervisor {
+func NewSupervisor(factory RegistererFactory) *Supervisor {
 	return &Supervisor{
-		wg: sync.WaitGroup{},
+		registererFactory: factory,
+		wg:                sync.WaitGroup{},
 	}
 }
 
@@ -81,8 +107,8 @@ func NewConsumer(
 	}, nil
 }
 
-func (cr *Consumer) runSession() (runErr error) {
-	reader, err := newReader(cr.consumerType, cr.config, cr.handler)
+func (cr *Consumer) runSession(factory RegistererFactory, workerID int) (runErr error) {
+	reader, err := newReader(cr.consumerType, cr.config, cr.handler, factory, workerID)
 	if err != nil {
 		return fmt.Errorf("create kafka consumer: %w", err)
 	}
@@ -113,9 +139,9 @@ func (s *Supervisor) StartConsumers(ctx context.Context, consumers []*Consumer) 
 		cr.setContext(ctx)
 	}
 
-	for _, cr := range consumers {
+	for workerID, cr := range consumers {
 		s.wg.Add(1)
-		go func(cr *Consumer) {
+		go func(cr *Consumer, workerID int) {
 			defer s.wg.Done()
 			defer cr.cancel()
 
@@ -134,20 +160,20 @@ func (s *Supervisor) StartConsumers(ctx context.Context, consumers []*Consumer) 
 				}
 			}()
 
-			cr.run()
-		}(cr)
+			cr.run(s.registererFactory, workerID)
+		}(cr, workerID)
 	}
 
 	return nil
 }
 
-func (cr *Consumer) run() {
+func (cr *Consumer) run(factory RegistererFactory, workerID int) {
 	for {
 		if cr.ctx.Err() != nil {
 			return
 		}
 
-		runErr := cr.runSession()
+		runErr := cr.runSession(factory, workerID)
 		if runErr == nil {
 			return
 		}

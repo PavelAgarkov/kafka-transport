@@ -3,18 +3,25 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/PavelAgarkov/kafka-transport/internal/producer"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 const (
-	produceInterval = 1000 * time.Millisecond
+	produceInterval = time.Second
 	produceTimeout  = 10 * time.Second
+	metricsAddr     = "127.0.0.1:9101"
 )
 
 type Message struct {
@@ -30,7 +37,7 @@ func main() {
 	}
 }
 
-func run() error {
+func run() (runErr error) {
 	ctx, cancel := signal.NotifyContext(
 		context.Background(),
 		syscall.SIGINT,
@@ -38,25 +45,64 @@ func run() error {
 	)
 	defer cancel()
 
+	registry := prometheus.NewRegistry()
+
 	p, err := producer.NewProducer(producer.Config{
 		Brokers: []string{
 			"localhost:19093",
 			"localhost:19094",
 			"localhost:19095",
 		},
-		Topic: "transport-test",
+		DisableIdempotency: true,
+		Topic:              "transport-test",
+		Acks:               kgo.LeaderAck(),
+		Partitioner:        kgo.RoundRobinPartitioner(),
+	}, func(_ producer.Config) prometheus.Registerer {
+		return prometheus.WrapRegistererWith(
+			prometheus.Labels{"producer": "transport"},
+			registry,
+		)
 	})
 	if err != nil {
 		return err
 	}
-
 	defer p.Close()
+
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
+
+	metricsServer := &http.Server{
+		Addr:              metricsAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	listener, err := net.Listen("tcp", metricsServer.Addr)
+	if err != nil {
+		return fmt.Errorf("listen for metrics: %w", err)
+	}
+	defer listener.Close()
+
+	metricsErrCh := make(chan error, 1)
+	go func() {
+		metricsErrCh <- metricsServer.Serve(listener)
+	}()
+
+	defer func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+
+		if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("shutdown metrics server: %w", err))
+		}
+	}()
+
+	log.Printf("metrics available at http://%s/metrics", listener.Addr())
 
 	ticker := time.NewTicker(produceInterval)
 	defer ticker.Stop()
 
 	var sequence uint64
-
 	runID := time.Now().UnixNano()
 
 	defer func() {
@@ -67,6 +113,12 @@ func run() error {
 		select {
 		case <-ctx.Done():
 			return nil
+
+		case err := <-metricsErrCh:
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return fmt.Errorf("serve metrics: %w", err)
 
 		case <-ticker.C:
 			if ctx.Err() != nil {
@@ -90,7 +142,6 @@ func run() error {
 			}
 
 			sequence++
-
 			if sequence%100 == 0 {
 				log.Printf("messages sent: %d", sequence)
 			}
@@ -110,9 +161,5 @@ func produce(
 	)
 	defer cancel()
 
-	return p.Produce(
-		produceCtx,
-		[]byte(key),
-		value,
-	)
+	return p.Produce(produceCtx, []byte(key), value)
 }

@@ -19,10 +19,7 @@ type ManualCommitReader struct {
 	handlerTimeout time.Duration
 }
 
-func NewManualCommitReader(
-	config Config,
-	handler Handler,
-) (*ManualCommitReader, error) {
+func NewManualCommitReader(config Config, handler Handler, hooks ...kgo.Hook) (*ManualCommitReader, error) {
 	if config.RetryInterval <= 0 {
 		config.RetryInterval = 3 * time.Second
 	}
@@ -32,6 +29,7 @@ func NewManualCommitReader(
 	}
 
 	client, err := kgo.NewClient(
+		kgo.WithHooks(hooks...),
 		kgo.SeedBrokers(config.Brokers...),
 		kgo.ConsumeTopics(config.Topic),
 		kgo.ConsumerGroup(config.GroupID),
@@ -86,7 +84,6 @@ func (c *ManualCommitReader) Start(ctx context.Context) error {
 			select {
 			case <-ctx.Done():
 				return nil
-
 			case <-time.After(c.retryInterval):
 			}
 		}
@@ -95,7 +92,6 @@ func (c *ManualCommitReader) Start(ctx context.Context) error {
 
 func (c *ManualCommitReader) consume(ctx context.Context) (bool, error) {
 	fetches := c.client.PollRecords(ctx, 1)
-
 	defer c.client.AllowRebalance()
 
 	retryFetch := false
@@ -130,21 +126,16 @@ func (c *ManualCommitReader) consume(ctx context.Context) (bool, error) {
 			)
 
 		default:
-			return false, fmt.Errorf(
-				"fetch kafka messages: %w",
-				err,
-			)
+			return false, fmt.Errorf("fetch kafka messages: %w", err)
 		}
 	}
 
 	iter := fetches.RecordIter()
-
 	if iter.Done() {
 		return retryFetch, nil
 	}
 
 	record := iter.Next()
-
 	if err := c.handle(ctx, []*kgo.Record{record}); err != nil {
 		slog.ErrorContext(
 			ctx,

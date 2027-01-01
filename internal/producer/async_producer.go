@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/plugin/kprom"
 )
 
 type DeliveryCallback func(record *kgo.Record, err error)
@@ -21,28 +22,42 @@ type AsyncProducer struct {
 	firstErr error
 }
 
-func NewAsyncProducer(config Config) (*AsyncProducer, error) {
-	client, err := kgo.NewClient(
+func NewAsyncProducer(config Config, factory RegistererFactory) (*AsyncProducer, error) {
+	if config.Partitioner == nil {
+		config.Partitioner = kgo.RoundRobinPartitioner()
+	}
+
+	opts := []kgo.Opt{
 		kgo.SeedBrokers(config.Brokers...),
 		kgo.DefaultProduceTopic(config.Topic),
-		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.RequiredAcks(config.Acks),
 		kgo.AllowAutoTopicCreation(),
+		kgo.RecordPartitioner(config.Partitioner),
 
-		kgo.ProducerLinger(5*time.Millisecond),
+		kgo.ProducerLinger(5 * time.Millisecond),
 		kgo.MaxBufferedRecords(10000),
-		kgo.RecordDeliveryTimeout(30*time.Second),
+		kgo.RecordDeliveryTimeout(30 * time.Second),
 
-		kgo.WithLogger(
-			kgo.BasicLogger(os.Stderr, kgo.LogLevelDebug, nil),
-		),
-	)
+		kgo.WithLogger(kgo.BasicLogger(os.Stderr, kgo.LogLevelDebug, nil)),
+	}
+
+	if config.DisableIdempotency {
+		opts = append(opts, kgo.DisableIdempotentWrite())
+	}
+
+	if factory != nil {
+		if registerer := factory(config); registerer != nil {
+			metrics := kprom.NewMetrics("kafka", kprom.Registerer(registerer))
+			opts = append(opts, kgo.WithHooks(metrics))
+		}
+	}
+
+	client, err := kgo.NewClient(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka async producer: %w", err)
 	}
 
-	return &AsyncProducer{
-		client: client,
-	}, nil
+	return &AsyncProducer{client: client}, nil
 }
 
 func (p *AsyncProducer) Produce(
@@ -72,6 +87,9 @@ func (p *AsyncProducer) Produce(
 }
 
 func (p *AsyncProducer) storeError(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	if p.firstErr == nil {
 		p.firstErr = err
 	}
@@ -84,8 +102,12 @@ func (p *AsyncProducer) Drain(ctx context.Context) error {
 
 	p.pending.Wait()
 
-	if p.firstErr != nil {
-		return fmt.Errorf("kafka delivery failed: %w", p.firstErr)
+	p.mu.Lock()
+	err := p.firstErr
+	p.mu.Unlock()
+
+	if err != nil {
+		return fmt.Errorf("kafka delivery failed: %w", err)
 	}
 
 	return nil
@@ -94,10 +116,7 @@ func (p *AsyncProducer) Drain(ctx context.Context) error {
 func (p *AsyncProducer) Close() error {
 	defer p.client.Close()
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		30*time.Second,
-	)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	return p.Drain(ctx)

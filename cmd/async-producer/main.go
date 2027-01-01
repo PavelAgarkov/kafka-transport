@@ -6,17 +6,23 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/PavelAgarkov/kafka-transport/internal/producer"
-
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-const produceInterval = 1000 * time.Millisecond
+const (
+	produceInterval = time.Second
+	metricsAddr     = "127.0.0.1:9103"
+)
 
 type Message struct {
 	ID        string    `json:"id"`
@@ -39,13 +45,53 @@ func run() (runErr error) {
 	)
 	defer cancel()
 
+	registry := prometheus.NewRegistry()
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
+
+	metricsServer := &http.Server{
+		Addr:              metricsAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	listener, err := net.Listen("tcp", metricsServer.Addr)
+	if err != nil {
+		return fmt.Errorf("listen for metrics: %w", err)
+	}
+	defer listener.Close()
+
+	metricsErrCh := make(chan error, 1)
+	go func() {
+		if err := metricsServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			metricsErrCh <- fmt.Errorf("serve metrics: %w", err)
+		}
+	}()
+
+	defer func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+
+		if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("shutdown metrics server: %w", err))
+		}
+	}()
+
 	p, err := producer.NewAsyncProducer(producer.Config{
 		Brokers: []string{
 			"localhost:19093",
 			"localhost:19094",
 			"localhost:19095",
 		},
-		Topic: "transport-test",
+		Topic:              "transport-test",
+		DisableIdempotency: true,
+		Acks:               kgo.LeaderAck(),
+		Partitioner:        kgo.RoundRobinPartitioner(),
+	}, func(_ producer.Config) prometheus.Registerer {
+		return prometheus.WrapRegistererWith(
+			prometheus.Labels{"producer": "transport-async"},
+			registry,
+		)
 	})
 	if err != nil {
 		return err
@@ -57,10 +103,7 @@ func run() (runErr error) {
 
 	defer func() {
 		if err := p.Close(); err != nil {
-			runErr = errors.Join(
-				runErr,
-				fmt.Errorf("close producer: %w", err),
-			)
+			runErr = errors.Join(runErr, fmt.Errorf("close producer: %w", err))
 		}
 
 		log.Printf(
@@ -71,21 +114,21 @@ func run() (runErr error) {
 		)
 	}()
 
+	log.Printf("metrics available at http://%s/metrics", listener.Addr())
+
 	ticker := time.NewTicker(produceInterval)
 	defer ticker.Stop()
 
 	runID := time.Now().UnixNano()
-
 	deliveryCtx := context.WithoutCancel(ctx)
+	deliveryErrCh := make(chan error, 1)
 
-	errCh := make(chan error, 1)
-
-	callback := func(record *kgo.Record, err error) {
+	callback := func(_ *kgo.Record, err error) {
 		if err != nil {
 			failed.Add(1)
 
 			select {
-			case errCh <- err:
+			case deliveryErrCh <- err:
 			default:
 			}
 
@@ -100,7 +143,10 @@ func run() (runErr error) {
 		case <-ctx.Done():
 			return nil
 
-		case err := <-errCh:
+		case err := <-metricsErrCh:
+			return err
+
+		case err := <-deliveryErrCh:
 			return fmt.Errorf("kafka delivery failed: %w", err)
 
 		case <-ticker.C:
@@ -121,13 +167,7 @@ func run() (runErr error) {
 			}
 
 			submitted++
-
-			p.Produce(
-				deliveryCtx,
-				[]byte(message.ID),
-				value,
-				callback,
-			)
+			p.Produce(deliveryCtx, []byte(message.ID), value, callback)
 
 			if submitted%100 == 0 {
 				log.Printf(

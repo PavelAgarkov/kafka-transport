@@ -4,14 +4,26 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/PavelAgarkov/kafka-transport/internal/producer"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-const batchSize = 10
+const (
+	batchSize      = 10
+	produceTimeout = 10 * time.Second
+	metricsAddr    = "127.0.0.1:9102"
+)
 
 type Message struct {
 	ID        string    `json:"id"`
@@ -21,34 +33,75 @@ type Message struct {
 }
 
 func main() {
-	if err := run(); err != nil {
+	metricsWait := flag.Duration("metrics-wait", 30*time.Second, "how long to serve metrics after the batch")
+	flag.Parse()
+
+	if err := run(*metricsWait); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run() error {
-	p, err := producer.NewBatchSyncProducer(producer.Config{
+func run(metricsWait time.Duration) (runErr error) {
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	registry := prometheus.NewRegistry()
+
+	p, err := producer.NewProducer(producer.Config{
 		Brokers: []string{
 			"localhost:19093",
 			"localhost:19094",
 			"localhost:19095",
 		},
-		Topic: "transport-test",
+		Topic:              "transport-test",
+		Acks:               kgo.LeaderAck(),
+		Partitioner:        kgo.RoundRobinPartitioner(),
+		DisableIdempotency: true,
+	}, func(_ producer.Config) prometheus.Registerer {
+		return prometheus.WrapRegistererWith(
+			prometheus.Labels{"producer": "transport-batch"},
+			registry,
+		)
 	})
 	if err != nil {
 		return err
 	}
-
 	defer p.Close()
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		10*time.Second,
-	)
-	defer cancel()
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
+
+	server := &http.Server{
+		Addr:              metricsAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return fmt.Errorf("listen for metrics: %w", err)
+	}
+	defer listener.Close()
+
+	metricsErrCh := make(chan error, 1)
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			metricsErrCh <- fmt.Errorf("serve metrics: %w", err)
+		}
+	}()
+
+	defer func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("shutdown metrics server: %w", err))
+		}
+	}()
+
+	log.Printf("metrics available at http://%s/metrics", listener.Addr())
 
 	messages := make([]producer.Message, 0, batchSize)
-
 	runID := time.Now().UnixNano()
 
 	for i := 1; i <= batchSize; i++ {
@@ -70,9 +123,10 @@ func run() error {
 		})
 	}
 
+	produceCtx, produceCancel := context.WithTimeout(ctx, produceTimeout)
 	start := time.Now()
-
-	results := p.Produce(ctx, messages)
+	results := p.ProduceMany(produceCtx, messages)
+	produceCancel()
 
 	var resultErr error
 	var delivered, failed int
@@ -80,21 +134,14 @@ func run() error {
 	for _, result := range results {
 		if result.Err != nil {
 			failed++
-
 			resultErr = errors.Join(
 				resultErr,
-				fmt.Errorf(
-					"produce message %s: %w",
-					result.Record.Key,
-					result.Err,
-				),
+				fmt.Errorf("produce message %s: %w", result.Record.Key, result.Err),
 			)
-
 			continue
 		}
 
 		delivered++
-
 		log.Printf(
 			"delivered: topic=%s partition=%d offset=%d key=%s",
 			result.Record.Topic,
@@ -111,6 +158,16 @@ func run() error {
 		failed,
 		time.Since(start),
 	)
+
+	timer := time.NewTimer(metricsWait)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	case err := <-metricsErrCh:
+		resultErr = errors.Join(resultErr, err)
+	}
 
 	return resultErr
 }

@@ -19,7 +19,7 @@ type AsyncCommitReader struct {
 	handlerTimeout time.Duration
 }
 
-func NewAsyncCommitReader(config Config, handler Handler) (*AsyncCommitReader, error) {
+func NewAsyncCommitReader(config Config, handler Handler, hooks ...kgo.Hook) (*AsyncCommitReader, error) {
 	if config.RetryInterval <= 0 {
 		config.RetryInterval = 3 * time.Second
 	}
@@ -33,6 +33,7 @@ func NewAsyncCommitReader(config Config, handler Handler) (*AsyncCommitReader, e
 	}
 
 	client, err := kgo.NewClient(
+		kgo.WithHooks(hooks...),
 		kgo.SeedBrokers(config.Brokers...),
 		kgo.ConsumeTopics(config.Topic),
 		kgo.ConsumerGroup(config.GroupID),
