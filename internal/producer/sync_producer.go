@@ -14,6 +14,7 @@ import (
 var ErrProducerClosed = errors.New("kafka producer is closed")
 
 type Producer struct {
+	config Config
 	client *kgo.Client
 
 	mu      sync.Mutex
@@ -51,7 +52,7 @@ func NewProducer(config Config, factory RegistererFactory) (*Producer, error) {
 		return nil, fmt.Errorf("create kafka client: %w", err)
 	}
 
-	return &Producer{client: client}, nil
+	return &Producer{config: config, client: client}, nil
 }
 
 func (p *Producer) beginProduce(ctx context.Context) error {
@@ -70,12 +71,21 @@ func (p *Producer) beginProduce(ctx context.Context) error {
 }
 
 func (p *Producer) Produce(ctx context.Context, key, value []byte) error {
+	return p.ProduceTo(ctx, "", key, value)
+}
+
+func (p *Producer) ProduceTo(ctx context.Context, topic string, key, value []byte) error {
 	if err := p.beginProduce(ctx); err != nil {
 		return err
 	}
 	defer p.pending.Done()
 
-	record := &kgo.Record{Key: key, Value: value}
+	record := &kgo.Record{
+		Topic: topic,
+		Key:   key,
+		Value: value,
+	}
+
 	if err := p.client.ProduceSync(ctx, record).FirstErr(); err != nil {
 		return fmt.Errorf("produce kafka message: %w", err)
 	}
@@ -84,9 +94,14 @@ func (p *Producer) Produce(ctx context.Context, key, value []byte) error {
 }
 
 func (p *Producer) ProduceMany(ctx context.Context, messages []Message) kgo.ProduceResults {
+	return p.ProduceManyTo(ctx, "", messages)
+}
+
+func (p *Producer) ProduceManyTo(ctx context.Context, topic string, messages []Message) kgo.ProduceResults {
 	records := make([]*kgo.Record, 0, len(messages))
 	for _, message := range messages {
 		records = append(records, &kgo.Record{
+			Topic: topic,
 			Key:   message.Key,
 			Value: message.Value,
 		})

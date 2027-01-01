@@ -15,15 +15,13 @@ import (
 type DeliveryCallback func(record *kgo.Record, err error)
 
 type AsyncProducer struct {
+	config Config
 	client *kgo.Client
 
-	pending sync.WaitGroup
-
-	mu       sync.Mutex
 	firstErr error
-
-	closed bool
-	config Config
+	mu       sync.Mutex
+	closed   bool
+	pending  sync.WaitGroup
 }
 
 func NewAsyncProducer(config Config, factory RegistererFactory) (*AsyncProducer, error) {
@@ -68,12 +66,11 @@ func NewAsyncProducer(config Config, factory RegistererFactory) (*AsyncProducer,
 	return &AsyncProducer{client: client, config: config}, nil
 }
 
-func (p *AsyncProducer) Produce(
-	ctx context.Context,
-	key []byte,
-	value []byte,
-	callback DeliveryCallback,
-) {
+func (p *AsyncProducer) Produce(ctx context.Context, key, value []byte, callback DeliveryCallback) {
+	p.ProduceTo(ctx, "", key, value, callback)
+}
+
+func (p *AsyncProducer) ProduceTo(ctx context.Context, topic string, key, value []byte, callback DeliveryCallback) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -85,7 +82,12 @@ func (p *AsyncProducer) Produce(
 	p.pending.Add(1)
 	p.mu.Unlock()
 
-	record := &kgo.Record{Key: key, Value: value}
+	record := &kgo.Record{
+		Topic: topic,
+		Key:   key,
+		Value: value,
+	}
+
 	p.client.Produce(ctx, record, func(r *kgo.Record, err error) {
 		defer p.pending.Done()
 

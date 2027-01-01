@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"net"
 	"net/http"
@@ -86,7 +87,14 @@ func run() (runErr error) {
 		Topic:              "transport-test",
 		DisableIdempotency: true,
 		Acks:               kgo.LeaderAck(),
-		Partitioner:        kgo.RoundRobinPartitioner(),
+		//Partitioner:        kgo.StickyKeyPartitioner(nil),
+		Partitioner: kgo.StickyKeyPartitioner(kgo.SaramaCompatHasher(
+			func(key []byte) uint32 {
+				h := fnv.New32a() // import "hash/fnv"
+				_, _ = h.Write(key)
+				return h.Sum32()
+			},
+		)),
 	}, func(_ producer.Config) prometheus.Registerer {
 		return prometheus.WrapRegistererWith(
 			prometheus.Labels{"producer": "transport-async"},

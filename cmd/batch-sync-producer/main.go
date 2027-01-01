@@ -55,7 +55,7 @@ func run(metricsWait time.Duration) (runErr error) {
 		},
 		Topic:              "transport-test",
 		Acks:               kgo.LeaderAck(),
-		Partitioner:        kgo.RoundRobinPartitioner(),
+		Partitioner:        kgo.StickyKeyPartitioner(nil),
 		DisableIdempotency: true,
 	}, func(_ producer.Config) prometheus.Registerer {
 		return prometheus.WrapRegistererWith(
