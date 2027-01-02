@@ -2,6 +2,7 @@ package producer
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -22,3 +23,7 @@ type SyncWriter interface {
 }
 
 type RegistererFactory func(config Config) prometheus.Registerer
+
+func producerPrefix(name, mode string) string {
+	return fmt.Sprintf("[kafka producer=%s mode=%s]", name, mode)
+}

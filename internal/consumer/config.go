@@ -2,9 +2,12 @@ package consumer
 
 import (
 	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 type Config struct {
+	LogLevel       kgo.LogLevel
 	Brokers        []string
 	Topic          string
 	GroupID        string
@@ -17,6 +20,4 @@ type Config struct {
 
 	FetchMaxPartitionBytes int32
 	FetchMaxBytes          int32
-	//kgo.FetchMaxPartitionBytes(1 * MiB),
-	//kgo.FetchMaxBytes(8 * MiB),
 }

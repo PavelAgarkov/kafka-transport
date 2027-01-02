@@ -12,6 +12,10 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
+const (
+	manualCommitMode = "manual-commit"
+)
+
 type ManualCommitReader struct {
 	client         *kgo.Client
 	handler        Handler
@@ -19,7 +23,7 @@ type ManualCommitReader struct {
 	handlerTimeout time.Duration
 }
 
-func NewManualCommitReader(config Config, handler Handler, hooks ...kgo.Hook) (*ManualCommitReader, error) {
+func NewManualCommitReader(config Config, workerID int, handler Handler, hooks ...kgo.Hook) (*ManualCommitReader, error) {
 	if config.RetryInterval <= 0 {
 		config.RetryInterval = 3 * time.Second
 	}
@@ -36,6 +40,11 @@ func NewManualCommitReader(config Config, handler Handler, hooks ...kgo.Hook) (*
 		config.FetchMaxBytes = 50 * 1024 * 1024 // 50 MB
 	}
 
+	if config.LogLevel <= 0 {
+		config.LogLevel = kgo.LogLevelInfo
+	}
+
+	prefix := readerPrefix(manualCommitMode, config.GroupID, workerID)
 	client, err := kgo.NewClient(
 		kgo.FetchMaxPartitionBytes(config.FetchMaxPartitionBytes),
 		kgo.FetchMaxBytes(config.FetchMaxBytes),
@@ -50,7 +59,7 @@ func NewManualCommitReader(config Config, handler Handler, hooks ...kgo.Hook) (*
 		kgo.BlockRebalanceOnPoll(),
 
 		kgo.WithLogger(
-			kgo.BasicLogger(os.Stderr, kgo.LogLevelDebug, nil),
+			kgo.BasicLogger(os.Stderr, config.LogLevel, func() string { return prefix }),
 		),
 
 		kgo.OnPartitionsAssigned(func(

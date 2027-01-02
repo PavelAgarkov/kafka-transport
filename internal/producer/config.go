@@ -7,6 +7,8 @@ import (
 )
 
 type Config struct {
+	Name               string
+	LogLevel           kgo.LogLevel
 	Brokers            []string
 	Topic              string
 	Acks               kgo.Acks

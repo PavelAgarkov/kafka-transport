@@ -12,6 +12,10 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
+const (
+	asyncSingleCommitMode = "async-single-commit"
+)
+
 type AsyncCommitReader struct {
 	client         *kgo.Client
 	handler        Handler
@@ -19,7 +23,7 @@ type AsyncCommitReader struct {
 	handlerTimeout time.Duration
 }
 
-func NewAsyncCommitReader(config Config, handler Handler, hooks ...kgo.Hook) (*AsyncCommitReader, error) {
+func NewAsyncCommitReader(config Config, workerID int, handler Handler, hooks ...kgo.Hook) (*AsyncCommitReader, error) {
 	if config.RetryInterval <= 0 {
 		config.RetryInterval = 3 * time.Second
 	}
@@ -40,6 +44,11 @@ func NewAsyncCommitReader(config Config, handler Handler, hooks ...kgo.Hook) (*A
 		config.FetchMaxBytes = 50 * 1024 * 1024 // 50 MB
 	}
 
+	if config.LogLevel <= 0 {
+		config.LogLevel = kgo.LogLevelInfo
+	}
+
+	prefix := readerPrefix(asyncSingleCommitMode, config.GroupID, workerID)
 	client, err := kgo.NewClient(
 		kgo.FetchMaxPartitionBytes(config.FetchMaxPartitionBytes),
 		kgo.FetchMaxBytes(config.FetchMaxBytes),
@@ -56,7 +65,7 @@ func NewAsyncCommitReader(config Config, handler Handler, hooks ...kgo.Hook) (*A
 		kgo.Balancers(kgo.CooperativeStickyBalancer()),
 
 		kgo.WithLogger(
-			kgo.BasicLogger(os.Stderr, kgo.LogLevelInfo, nil),
+			kgo.BasicLogger(os.Stderr, config.LogLevel, func() string { return prefix }),
 		),
 
 		kgo.OnPartitionsAssigned(func(

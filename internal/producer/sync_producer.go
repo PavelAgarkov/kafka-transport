@@ -11,6 +11,10 @@ import (
 	"github.com/twmb/franz-go/plugin/kprom"
 )
 
+const (
+	syncProducerMode = "sync"
+)
+
 var ErrProducerClosed = errors.New("kafka producer is closed")
 
 type Producer struct {
@@ -39,6 +43,11 @@ func NewProducer(
 		config.MaxBufferedBytes = 10 * 1024 * 1024 // 10 MiB
 	}
 
+	if config.LogLevel <= 0 {
+		config.LogLevel = kgo.LogLevelInfo
+	}
+
+	prefix := producerPrefix(config.Name, syncProducerMode)
 	opts := []kgo.Opt{
 		kgo.ProducerBatchMaxBytes(config.ProducerBatchMaxBytes),
 		kgo.MaxBufferedBytes(config.MaxBufferedBytes),
@@ -47,7 +56,7 @@ func NewProducer(
 		kgo.RequiredAcks(config.Acks),
 		kgo.AllowAutoTopicCreation(),
 		kgo.RecordPartitioner(config.Partitioner),
-		kgo.WithLogger(kgo.BasicLogger(os.Stderr, kgo.LogLevelDebug, nil)),
+		kgo.WithLogger(kgo.BasicLogger(os.Stderr, config.LogLevel, func() string { return prefix })),
 	}
 
 	if config.DisableIdempotency {

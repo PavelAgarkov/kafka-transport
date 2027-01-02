@@ -51,6 +51,7 @@ func run() (runErr error) {
 	registry := prometheus.NewRegistry()
 
 	p, err := producer.NewProducer(producer.Config{
+		Name: "test.transport",
 		Brokers: []string{
 			"localhost:19093",
 			"localhost:19094",

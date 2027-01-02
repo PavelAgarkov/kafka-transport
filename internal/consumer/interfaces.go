@@ -28,3 +28,7 @@ func AdaptSingleHandler(handler SingleHandler) Handler {
 		return handler(ctx, records[0])
 	}
 }
+
+func readerPrefix(kind string, groupID string, workerID int) string {
+	return fmt.Sprintf("[kafka consumer mode=%s group=%s worker=%d]", kind, groupID, workerID)
+}

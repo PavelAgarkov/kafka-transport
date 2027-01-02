@@ -12,6 +12,10 @@ import (
 	"github.com/twmb/franz-go/plugin/kprom"
 )
 
+const (
+	asyncProducerMode = "async"
+)
+
 type DeliveryCallback func(record *kgo.Record, err error)
 
 type AsyncProducer struct {
@@ -41,6 +45,11 @@ func NewAsyncProducer(config Config, factory RegistererFactory, hooks ...kgo.Hoo
 		config.MaxBufferedBytes = 10 * 1024 * 1024 // 10 MiB
 	}
 
+	if config.LogLevel <= 0 {
+		config.LogLevel = kgo.LogLevelInfo
+	}
+
+	prefix := producerPrefix(config.Name, asyncProducerMode)
 	opts := []kgo.Opt{
 		kgo.ProducerBatchMaxBytes(config.ProducerBatchMaxBytes),
 		kgo.MaxBufferedBytes(config.MaxBufferedBytes),
@@ -54,7 +63,7 @@ func NewAsyncProducer(config Config, factory RegistererFactory, hooks ...kgo.Hoo
 		kgo.MaxBufferedRecords(10000),
 		kgo.RecordDeliveryTimeout(30 * time.Second),
 
-		kgo.WithLogger(kgo.BasicLogger(os.Stderr, kgo.LogLevelDebug, nil)),
+		kgo.WithLogger(kgo.BasicLogger(os.Stderr, config.LogLevel, func() string { return prefix })),
 	}
 
 	if config.DisableIdempotency {

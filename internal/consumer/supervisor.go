@@ -41,10 +41,10 @@ func newReader(
 	allHooks = append(allHooks, hooks...)
 
 	if kind == Manual {
-		return NewManualCommitReader(config, handler, allHooks...)
+		return NewManualCommitReader(config, workerID, handler, allHooks...)
 	}
 
-	return NewAsyncCommitReader(config, handler, allHooks...)
+	return NewAsyncCommitReader(config, workerID, handler, allHooks...)
 }
 
 type Supervisor struct {
