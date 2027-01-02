@@ -26,30 +26,25 @@ func newReader(
 	handler Handler,
 	factory RegistererFactory,
 	workerID int,
+	hooks ...kgo.Hook,
 ) (Reader, error) {
-	makeHooks := func() []kgo.Hook {
-		if factory == nil {
-			return nil
-		}
-
-		registerer := factory(config, string(kind), workerID)
-		if registerer == nil {
-			return nil
-		}
-
-		return []kgo.Hook{
-			kprom.NewMetrics("kafka", kprom.Registerer(registerer)),
-		}
-	}
-
-	switch kind {
-	case Async:
-		return NewAsyncCommitReader(config, handler, makeHooks()...)
-	case Manual:
-		return NewManualCommitReader(config, handler, makeHooks()...)
-	default:
+	if kind != Async && kind != Manual {
 		return nil, fmt.Errorf("unknown consumer type: %s", kind)
 	}
+
+	allHooks := make([]kgo.Hook, 0, len(hooks)+1)
+	if factory != nil {
+		if registerer := factory(config, string(kind), workerID); registerer != nil {
+			allHooks = append(allHooks, kprom.NewMetrics("kafka", kprom.Registerer(registerer)))
+		}
+	}
+	allHooks = append(allHooks, hooks...)
+
+	if kind == Manual {
+		return NewManualCommitReader(config, handler, allHooks...)
+	}
+
+	return NewAsyncCommitReader(config, handler, allHooks...)
 }
 
 type Supervisor struct {
@@ -65,6 +60,7 @@ func NewSupervisor(factory RegistererFactory) *Supervisor {
 }
 
 type Consumer struct {
+	hooks           []kgo.Hook
 	consumerType    consumerType
 	ctx             context.Context
 	cancel          context.CancelFunc
@@ -84,6 +80,7 @@ func NewConsumer(
 	handler Handler,
 	restartInterval time.Duration,
 	consumerType consumerType,
+	hooks ...kgo.Hook,
 ) (*Consumer, error) {
 	if handler == nil {
 		return nil, errors.New("handler is nil")
@@ -104,11 +101,12 @@ func NewConsumer(
 		handler:         handler,
 		restartInterval: restartInterval,
 		consumerType:    consumerType,
+		hooks:           append([]kgo.Hook(nil), hooks...),
 	}, nil
 }
 
 func (cr *Consumer) runSession(factory RegistererFactory, workerID int) (runErr error) {
-	reader, err := newReader(cr.consumerType, cr.config, cr.handler, factory, workerID)
+	reader, err := newReader(cr.consumerType, cr.config, cr.handler, factory, workerID, cr.hooks...)
 	if err != nil {
 		return fmt.Errorf("create kafka consumer: %w", err)
 	}

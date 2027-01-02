@@ -22,12 +22,26 @@ type Producer struct {
 	pending sync.WaitGroup
 }
 
-func NewProducer(config Config, factory RegistererFactory) (*Producer, error) {
+func NewProducer(
+	config Config,
+	factory RegistererFactory,
+	hooks ...kgo.Hook,
+) (*Producer, error) {
 	if config.Partitioner == nil {
 		config.Partitioner = kgo.RoundRobinPartitioner()
 	}
 
+	if config.ProducerBatchMaxBytes <= 0 {
+		config.ProducerBatchMaxBytes = 1024 * 1024 // 1 MiB
+	}
+
+	if config.MaxBufferedBytes <= 0 {
+		config.MaxBufferedBytes = 10 * 1024 * 1024 // 10 MiB
+	}
+
 	opts := []kgo.Opt{
+		kgo.ProducerBatchMaxBytes(config.ProducerBatchMaxBytes),
+		kgo.MaxBufferedBytes(config.MaxBufferedBytes),
 		kgo.SeedBrokers(config.Brokers...),
 		kgo.DefaultProduceTopic(config.Topic),
 		kgo.RequiredAcks(config.Acks),
@@ -40,11 +54,16 @@ func NewProducer(config Config, factory RegistererFactory) (*Producer, error) {
 		opts = append(opts, kgo.DisableIdempotentWrite())
 	}
 
+	allHooks := make([]kgo.Hook, 0, len(hooks)+1)
 	if factory != nil {
 		if registerer := factory(config); registerer != nil {
-			metrics := kprom.NewMetrics("kafka", kprom.Registerer(registerer))
-			opts = append(opts, kgo.WithHooks(metrics))
+			allHooks = append(allHooks, kprom.NewMetrics("kafka", kprom.Registerer(registerer)))
 		}
+	}
+	allHooks = append(allHooks, hooks...)
+
+	if len(allHooks) > 0 {
+		opts = append(opts, kgo.WithHooks(allHooks...))
 	}
 
 	client, err := kgo.NewClient(opts...)

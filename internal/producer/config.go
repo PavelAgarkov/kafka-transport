@@ -13,4 +13,7 @@ type Config struct {
 	Partitioner        kgo.Partitioner
 	DisableIdempotency bool
 	DrainTimeout       time.Duration
+
+	ProducerBatchMaxBytes int32
+	MaxBufferedBytes      int
 }

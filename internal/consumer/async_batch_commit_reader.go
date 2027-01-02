@@ -38,6 +38,7 @@ type AsyncBatchCommitConsumer struct {
 func NewAsyncBatchCommitConsumer(
 	config Config,
 	handler BatchHandler,
+	hooks ...kgo.Hook,
 ) (*AsyncBatchCommitConsumer, error) {
 	if config.BatchSize <= 0 {
 		config.BatchSize = 100
@@ -69,6 +70,9 @@ func NewAsyncBatchCommitConsumer(
 	}
 
 	client, err := kgo.NewClient(
+		kgo.FetchMaxPartitionBytes(config.FetchMaxPartitionBytes),
+		kgo.FetchMaxBytes(config.FetchMaxBytes),
+		kgo.WithHooks(hooks...),
 		kgo.SeedBrokers(config.Brokers...),
 		kgo.ConsumeTopics(config.Topic),
 		kgo.ConsumerGroup(config.GroupID),

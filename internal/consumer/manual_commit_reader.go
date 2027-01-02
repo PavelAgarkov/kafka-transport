@@ -28,7 +28,17 @@ func NewManualCommitReader(config Config, handler Handler, hooks ...kgo.Hook) (*
 		config.HandlerTimeout = 10 * time.Second
 	}
 
+	if config.FetchMaxPartitionBytes <= 0 {
+		config.FetchMaxPartitionBytes = 10 * 1024 * 1024 // 10 MB
+	}
+
+	if config.FetchMaxBytes <= 0 {
+		config.FetchMaxBytes = 50 * 1024 * 1024 // 50 MB
+	}
+
 	client, err := kgo.NewClient(
+		kgo.FetchMaxPartitionBytes(config.FetchMaxPartitionBytes),
+		kgo.FetchMaxBytes(config.FetchMaxBytes),
 		kgo.WithHooks(hooks...),
 		kgo.SeedBrokers(config.Brokers...),
 		kgo.ConsumeTopics(config.Topic),
