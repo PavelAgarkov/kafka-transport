@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/PavelAgarkov/kafka-transport/internal/consumer"
+	consumer2 "github.com/PavelAgarkov/kafka-transport/internal/franz-go/consumer"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -34,7 +35,7 @@ func run() error {
 	)
 	defer cancel()
 
-	config := consumer.Config{
+	config := consumer2.Config{
 		Brokers: []string{
 			"localhost:19093",
 			"localhost:19094",

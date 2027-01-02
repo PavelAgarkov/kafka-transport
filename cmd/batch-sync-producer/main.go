@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/PavelAgarkov/kafka-transport/internal/producer"
+	producer2 "github.com/PavelAgarkov/kafka-transport/internal/franz-go/producer"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -47,7 +47,7 @@ func run(metricsWait time.Duration) (runErr error) {
 
 	registry := prometheus.NewRegistry()
 
-	p, err := producer.NewProducer(producer.Config{
+	p, err := producer2.NewProducer(producer2.Config{
 		Brokers: []string{
 			"localhost:19093",
 			"localhost:19094",
@@ -57,7 +57,7 @@ func run(metricsWait time.Duration) (runErr error) {
 		Acks:               kgo.LeaderAck(),
 		Partitioner:        kgo.StickyKeyPartitioner(nil),
 		DisableIdempotency: true,
-	}, func(_ producer.Config) prometheus.Registerer {
+	}, func(_ producer2.Config) prometheus.Registerer {
 		return prometheus.WrapRegistererWith(
 			prometheus.Labels{"producer": "transport-batch"},
 			registry,
@@ -101,7 +101,7 @@ func run(metricsWait time.Duration) (runErr error) {
 
 	log.Printf("metrics available at http://%s/metrics", listener.Addr())
 
-	messages := make([]producer.Message, 0, batchSize)
+	messages := make([]producer2.Message, 0, batchSize)
 	runID := time.Now().UnixNano()
 
 	for i := 1; i <= batchSize; i++ {
@@ -117,7 +117,7 @@ func run(metricsWait time.Duration) (runErr error) {
 			return fmt.Errorf("marshal message: %w", err)
 		}
 
-		messages = append(messages, producer.Message{
+		messages = append(messages, producer2.Message{
 			Key:   []byte(message.ID),
 			Value: value,
 		})

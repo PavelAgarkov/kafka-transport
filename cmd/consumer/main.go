@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/PavelAgarkov/kafka-transport/internal/consumer"
+	consumer2 "github.com/PavelAgarkov/kafka-transport/internal/franz-go/consumer"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -39,7 +39,7 @@ func run() error {
 	)
 	defer cancel()
 
-	config := consumer.Config{
+	config := consumer2.Config{
 		Brokers: []string{
 			"localhost:19093",
 			"localhost:19094",
@@ -51,9 +51,9 @@ func run() error {
 		HandlerTimeout: 10 * time.Second,
 	}
 
-	consumerList := make([]*consumer.Consumer, consumerCount)
+	consumerList := make([]*consumer2.Consumer, consumerCount)
 	for i := 0; i < consumerCount; i++ {
-		con, err := consumer.NewConsumer(config, consumer.AdaptSingleHandler(handle), restartInterval, consumer.Async)
+		con, err := consumer2.NewConsumer(config, consumer2.AdaptSingleHandler(handle), restartInterval, consumer2.Async)
 		if err != nil {
 			return fmt.Errorf("create consumer %d: %w", i, err)
 		}
@@ -77,7 +77,7 @@ func run() error {
 	}
 	defer listener.Close()
 
-	supervisor := consumer.NewSupervisor(func(config consumer.Config, mode string, workerID int) prometheus.Registerer {
+	supervisor := consumer2.NewSupervisor(func(config consumer2.Config, mode string, workerID int) prometheus.Registerer {
 		return prometheus.WrapRegistererWith(
 			prometheus.Labels{
 				"consumer_group": config.GroupID,

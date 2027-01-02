@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/PavelAgarkov/kafka-transport/internal/producer"
+	producer2 "github.com/PavelAgarkov/kafka-transport/internal/franz-go/producer"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -50,7 +50,7 @@ func run() (runErr error) {
 
 	registry := prometheus.NewRegistry()
 
-	p, err := producer.NewProducer(producer.Config{
+	p, err := producer2.NewProducer(producer2.Config{
 		Name: "test.transport",
 		Brokers: []string{
 			"localhost:19093",
@@ -68,7 +68,7 @@ func run() (runErr error) {
 				return h.Sum32()
 			},
 		)),
-	}, func(_ producer.Config) prometheus.Registerer {
+	}, func(_ producer2.Config) prometheus.Registerer {
 		return prometheus.WrapRegistererWith(
 			prometheus.Labels{"producer": "transport"},
 			registry,
@@ -181,7 +181,7 @@ func run() (runErr error) {
 
 func produce(
 	ctx context.Context,
-	p *producer.Producer,
+	p *producer2.Producer,
 	key string,
 	value []byte,
 ) error {
@@ -194,7 +194,7 @@ func produce(
 	return p.Produce(produceCtx, []byte(key), value)
 }
 
-func runBatchProducer(ctx context.Context, p *producer.Producer, runID int64) {
+func runBatchProducer(ctx context.Context, p *producer2.Producer, runID int64) {
 	ticker := time.NewTicker(batchInterval)
 	defer ticker.Stop()
 
@@ -212,7 +212,7 @@ func runBatchProducer(ctx context.Context, p *producer.Producer, runID int64) {
 			return
 		}
 
-		messages := make([]producer.Message, 0, batchSize)
+		messages := make([]producer2.Message, 0, batchSize)
 
 		for i := 0; i < batchSize; i++ {
 			sequence++
@@ -230,7 +230,7 @@ func runBatchProducer(ctx context.Context, p *producer.Producer, runID int64) {
 				continue
 			}
 
-			messages = append(messages, producer.Message{
+			messages = append(messages, producer2.Message{
 				Key:   []byte(message.ID),
 				Value: value,
 			})

@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	asyncSingleCommitMode = "async-single-commit"
+	asyncCommitMode = "async-commit"
 )
 
 type AsyncCommitReader struct {
@@ -48,7 +48,7 @@ func NewAsyncCommitReader(config Config, workerID int, handler Handler, hooks ..
 		config.LogLevel = kgo.LogLevelInfo
 	}
 
-	prefix := readerPrefix(asyncSingleCommitMode, config.GroupID, workerID)
+	prefix := readerPrefix(asyncCommitMode, config.GroupID, workerID)
 	client, err := kgo.NewClient(
 		kgo.FetchMaxPartitionBytes(config.FetchMaxPartitionBytes),
 		kgo.FetchMaxBytes(config.FetchMaxBytes),

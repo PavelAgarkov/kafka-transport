@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/PavelAgarkov/kafka-transport/internal/producer"
+	producer2 "github.com/PavelAgarkov/kafka-transport/internal/franz-go/producer"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -78,7 +78,7 @@ func run() (runErr error) {
 		}
 	}()
 
-	p, err := producer.NewAsyncProducer(producer.Config{
+	p, err := producer2.NewAsyncProducer(producer2.Config{
 		Brokers: []string{
 			"localhost:19093",
 			"localhost:19094",
@@ -95,7 +95,7 @@ func run() (runErr error) {
 				return h.Sum32()
 			},
 		)),
-	}, func(_ producer.Config) prometheus.Registerer {
+	}, func(_ producer2.Config) prometheus.Registerer {
 		return prometheus.WrapRegistererWith(
 			prometheus.Labels{"producer": "transport-async"},
 			registry,
